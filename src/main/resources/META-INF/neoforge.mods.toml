@@ -1,0 +1,58 @@
+modLoader = "javafml"
+loaderVersion = "${loader_version_range}"
+license = "${mod_license}"
+
+[[mods]]
+modId = "${mod_id}"
+version = "${mod_version}"
+displayName = "${mod_name}"
+authors = "${mod_authors}"
+description = '''${mod_description}'''
+
+[[mixins]]
+config = "create_aero_radar.mixins.json"
+
+[[dependencies.${mod_id}]]
+modId = "neoforge"
+type = "required"
+versionRange = "${neo_version_range}"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.${mod_id}]]
+modId = "minecraft"
+type = "required"
+versionRange = "${minecraft_version_range}"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.${mod_id}]]
+modId = "create"
+type = "required"
+versionRange = "${create_version_range}"
+ordering = "AFTER"
+side = "BOTH"
+
+# Hard dependency required by the license: this addon only loads alongside Create Radars.
+[[dependencies.${mod_id}]]
+modId = "create_radar"
+type = "required"
+versionRange = "[0.4,)"
+ordering = "AFTER"
+side = "BOTH"
+
+# The swivel bearing block belongs to Simulated.
+[[dependencies.${mod_id}]]
+modId = "simulated"
+type = "required"
+versionRange = "[1.2.1,)"
+ordering = "AFTER"
+side = "BOTH"
+
+# Simulated builds on Sable sub-levels.
+[[dependencies.${mod_id}]]
+modId = "sable"
+type = "required"
+versionRange = "[1.2.1,)"
+ordering = "AFTER"
+side = "BOTH"

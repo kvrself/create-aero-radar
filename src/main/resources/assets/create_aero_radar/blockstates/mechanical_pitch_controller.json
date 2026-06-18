@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "axis=x": { "model": "create_aero_radar:block/mechanical_pitch_controller", "x": 90, "y": 90 },
+    "axis=y": { "model": "create_aero_radar:block/mechanical_pitch_controller" },
+    "axis=z": { "model": "create_aero_radar:block/mechanical_pitch_controller", "x": 90, "y": 180 }
+  }
+}

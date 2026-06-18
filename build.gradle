@@ -1,0 +1,137 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.80'
+    id 'idea'
+}
+
+tasks.named('wrapper', Wrapper).configure {
+    distributionType = Wrapper.DistributionType.BIN
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+neoForge {
+    version = project.neo_version
+
+    parchment {
+        mappingsVersion = project.parchment_mappings_version
+        minecraftVersion = project.parchment_minecraft_version
+    }
+
+    runs {
+        client {
+            client()
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        }
+        server {
+            server()
+            programArgument ''
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        }
+        data {
+            data()
+            programArguments.addAll '--mod', project.mod_id, '--all', '--output', file('src/generated/resources/').getAbsolutePath(), '--existing', file('src/main/resources/').getAbsolutePath()
+        }
+        configureEach {
+            systemProperty 'forge.logging.markers', 'REGISTRIES'
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+sourceSets.main.resources { srcDir 'src/generated/resources' }
+
+configurations {
+    runtimeClasspath.extendsFrom localRuntime
+}
+
+repositories {
+    mavenLocal()
+    maven { url = "https://cursemaven.com" }                 // CurseForge artifacts (e.g. official Create Radar)
+    maven { url = "https://maven.createmod.net" }            // Create, Ponder, Flywheel
+    maven { url = "https://maven.ithundxr.dev/snapshots" }   // Registrate
+    maven { name = "RyanHCode Maven"; url = "https://maven.ryanhcode.dev/releases" } // Sable, Simulated, Aeronautics, Offroad
+    maven { name = "BlameJared"; url = "https://maven.blamejared.com" }      // Veil, JEI
+    maven { name = "Illusivec4"; url = "https://maven.theillusivec4.top/" }  // Curios (transitive of Simulated/Offroad/Aeronautics)
+    exclusiveContent {
+        forRepository {
+            maven { name = "Modrinth"; url = "https://api.modrinth.com/maven" }
+        }
+        filter { includeGroup "maven.modrinth" }
+    }
+    flatDir { dirs 'lib' }
+}
+
+dependencies {
+    // --- Create + its API stack (kinetics base classes, Registrate, Ponder, Flywheel) ---
+    compileOnly("com.simibubi.create:create-${minecraft_version}:${create_version}:slim") { transitive = false }
+    localRuntime("com.simibubi.create:create-${minecraft_version}:${create_version}") { transitive = false }
+    compileOnly("net.createmod.ponder:ponder-neoforge:${ponder_version}+mc${minecraft_version}")
+    localRuntime("net.createmod.ponder:ponder-neoforge:${ponder_version}+mc${minecraft_version}")
+    compileOnly("dev.engine-room.flywheel:flywheel-neoforge-api-${minecraft_version}:${flywheel_version}")
+    localRuntime("dev.engine-room.flywheel:flywheel-neoforge-${minecraft_version}:${flywheel_version}")
+    compileOnly("com.tterrag.registrate:Registrate:${registrate_version}")
+    localRuntime("com.tterrag.registrate:Registrate:${registrate_version}")
+
+    // --- Sable + Simulated (the swivel bearing lives in Simulated) ---
+    compileOnly("foundry.veil:veil-neoforge-${minecraft_version}:${veil_version}") { exclude group: "maven.modrinth" }
+    localRuntime("foundry.veil:veil-neoforge-${minecraft_version}:${veil_version}")
+    compileOnly("dev.ryanhcode.sable:sable-neoforge-${minecraft_version}:${sable_version}") { exclude group: "foundry.veil" }
+    localRuntime("dev.ryanhcode.sable:sable-neoforge-${minecraft_version}:${sable_version}")
+    compileOnly("dev.simulated_team.simulated:simulated-neoforge-${minecraft_version}:${simulated_version}")
+    localRuntime("dev.simulated_team.simulated:simulated-neoforge-${minecraft_version}:${simulated_version}")
+    compileOnly("dev.ryanhcode.offroad:offroad-neoforge-${minecraft_version}:${offroad_version}")
+    localRuntime("dev.ryanhcode.offroad:offroad-neoforge-${minecraft_version}:${offroad_version}")
+    compileOnly("dev.eriksonn.aeronautics:aeronautics-neoforge-${minecraft_version}:${aeronautics_version}")
+    localRuntime("dev.eriksonn.aeronautics:aeronautics-neoforge-${minecraft_version}:${aeronautics_version}")
+
+    // --- Official, UNMODIFIED Create: Radars (HARD dependency) pulled straight from Modrinth. ---
+    // We only touch its stable public radar API (StationaryRadarBlockEntity#getTracks / RadarTrack).
+    // compileOnly is enough for `./gradlew build`; testing is done by dropping the built addon jar into a
+    // modpack that already has Create Radars + its deps (CBC etc.), so we don't localRuntime it here.
+    compileOnly("maven.modrinth:create-radars:${create_radar_version}") { transitive = false }
+
+    annotationProcessor "org.spongepowered:mixin:0.8.5:processor"
+}
+
+tasks.withType(ProcessResources).configureEach {
+    var replaceProperties = [
+            minecraft_version: minecraft_version,
+            minecraft_version_range: minecraft_version_range,
+            neo_version: neo_version,
+            neo_version_range: neo_version_range,
+            loader_version_range: loader_version_range,
+            mod_id: mod_id,
+            mod_name: mod_name,
+            mod_license: mod_license,
+            mod_version: mod_version,
+            mod_authors: mod_authors,
+            mod_description: mod_description,
+            create_version_range: create_version_range,
+    ]
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/neoforge.mods.toml']) { expand replaceProperties }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+idea {
+    module {
+        downloadSources = true
+        downloadJavadoc = true
+    }
+}
