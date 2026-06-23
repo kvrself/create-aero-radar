@@ -40,6 +40,7 @@ public class AeroRadarCreativeTabs {
         output.accept(AeroRadarBlocks.MECHANICAL_YAW_CONTROLLER.asStack());
         output.accept(AeroRadarBlocks.MECHANICAL_PITCH_CONTROLLER.asStack());
         output.accept(AeroRadarItems.RADAR_LINK.asStack());
+        output.accept(AeroRadarItems.BALLISTICS_DEBUG_STICK.asStack());
         output.accept(AeroRadarItems.WHITE_MONSTER.asStack());
     }
 

@@ -3,6 +3,9 @@ package com.lowtierchud.aeroradar.item;
 import com.lowtierchud.aeroradar.block.controller.MechanicalAimControllerBlockEntity;
 import com.lowtierchud.aeroradar.link.CbcFixedMounts;
 import com.lowtierchud.aeroradar.link.RadarNetworkLinks;
+import com.happysg.radar.block.behavior.networks.NetworkData;
+import com.happysg.radar.block.behavior.networks.WeaponNetworkData;
+import com.happysg.radar.block.controller.networkcontroller.NetworkFiltererBlockEntity;
 import com.happysg.radar.block.radar.behavior.IRadar;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
@@ -43,6 +46,7 @@ public class RadarLinkItem extends Item {
     private static final String MUZZLE_FACE_KEY = "LinkedMuzzleFace";
     private static final String GUN_A_KEY = "LinkedParallaxGunA";
     private static final String GUN_B_KEY = "LinkedParallaxGunB";
+    private static final String FILTERER_KEY = "LinkedFilterer";
 
     public RadarLinkItem(Properties properties) {
         super(properties);
@@ -99,6 +103,18 @@ public class RadarLinkItem extends Item {
             return InteractionResult.SUCCESS;
         }
 
+        // Create: Radars auto-target bridge: click a Network Filterer, then this addon's controller. Create: Radars
+        // only auto-picks targets for filter networks that have a weapon group/endpoint.
+        if (be instanceof NetworkFiltererBlockEntity) {
+            if (!level.isClientSide) {
+                setSelectedFilterer(stack, pos);
+                player.displayClientMessage(
+                        Component.translatable("item.create_aero_radar.radar_link.filterer_selected",
+                                pos.getX(), pos.getY(), pos.getZ()).withStyle(ChatFormatting.AQUA), true);
+            }
+            return InteractionResult.SUCCESS;
+        }
+
         // Click 2 for radar pairing: click a spinning radar, then a plane/non-spinning radar. The spinning radar stays
         // the Create: Radars network owner; the plane radar contributes its narrow lock FOV/tracks.
         if (be instanceof IRadar) {
@@ -126,7 +142,8 @@ public class RadarLinkItem extends Item {
             BlockPos muzzlePos = getSelectedMuzzle(stack);
             BlockPos gunA = getSelectedGunA(stack);
             BlockPos gunB = getSelectedGunB(stack);
-            if (radarPos == null && muzzlePos == null && gunA == null && gunB == null) {
+            BlockPos filtererPos = getSelectedFilterer(stack);
+            if (radarPos == null && muzzlePos == null && gunA == null && gunB == null && filtererPos == null) {
                 // Nothing pending -> the click is an inspection: report why the controller is or isn't aiming.
                 if (!level.isClientSide) {
                     for (Component line : controller.statusReport()) {
@@ -155,6 +172,8 @@ public class RadarLinkItem extends Item {
                             Component.translatable("item.create_aero_radar.radar_link.guns_linked",
                                     gunA.getX(), gunA.getY(), gunA.getZ(),
                                     gunB.getX(), gunB.getY(), gunB.getZ()).withStyle(ChatFormatting.GREEN), true);
+                } else if (filtererPos != null) {
+                    linkControllerToFilterer(level, filtererPos, pos, player);
                 } else {
                     player.displayClientMessage(
                             Component.translatable("item.create_aero_radar.radar_link.gun_pair_incomplete")
@@ -179,6 +198,39 @@ public class RadarLinkItem extends Item {
         }
 
         return null; // neither a radar nor a controller - let the click pass through untouched
+    }
+
+    private static void linkControllerToFilterer(Level level, BlockPos filtererPos, BlockPos controllerPos,
+                                                 Player player) {
+        if (!(level instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        if (!(level.getBlockEntity(filtererPos) instanceof NetworkFiltererBlockEntity filterer)) {
+            player.displayClientMessage(
+                    Component.translatable("item.create_aero_radar.radar_link.filterer_missing")
+                            .withStyle(ChatFormatting.RED), true);
+            return;
+        }
+
+        WeaponNetworkData weaponData = WeaponNetworkData.get(serverLevel);
+        WeaponNetworkData.Group weaponGroup = weaponData.getOrCreateGroup(serverLevel.dimension(), controllerPos);
+        weaponData.tryMergeIntoGroup(weaponGroup, controllerPos, null, null);
+
+        NetworkData filterData = NetworkData.get(serverLevel);
+        NetworkData.Group filterGroup = filterData.getOrCreateGroup(serverLevel.dimension(), filtererPos);
+        if (!filterData.canAttachWeaponEndpoint(filterGroup, controllerPos, controllerPos)) {
+            player.displayClientMessage(
+                    Component.translatable("item.create_aero_radar.radar_link.weapon_group_denied")
+                            .withStyle(ChatFormatting.RED), true);
+            return;
+        }
+        filterData.attachWeaponEndpoint(filterGroup, controllerPos, controllerPos);
+        filterer.applyFiltersToNetwork();
+
+        player.displayClientMessage(
+                Component.translatable("item.create_aero_radar.radar_link.weapon_group_linked",
+                        filtererPos.getX(), filtererPos.getY(), filtererPos.getZ())
+                        .withStyle(ChatFormatting.GREEN), true);
     }
 
     private static void linkRadarPair(Level level, BlockPos firstPos, BlockPos secondPos, Player player, ItemStack stack) {
@@ -227,6 +279,7 @@ public class RadarLinkItem extends Item {
         tag.remove(MUZZLE_FACE_KEY);
         tag.remove(GUN_A_KEY);
         tag.remove(GUN_B_KEY);
+        tag.remove(FILTERER_KEY);
         tag.putLong(RADAR_KEY, pos.asLong());
         stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
     }
@@ -236,6 +289,7 @@ public class RadarLinkItem extends Item {
         tag.remove(RADAR_KEY);
         tag.remove(GUN_A_KEY);
         tag.remove(GUN_B_KEY);
+        tag.remove(FILTERER_KEY);
         tag.putLong(MUZZLE_KEY, pos.asLong());
         if (face != null) {
             tag.putInt(MUZZLE_FACE_KEY, face.get3DDataValue());
@@ -257,8 +311,20 @@ public class RadarLinkItem extends Item {
         tag.remove(RADAR_KEY);
         tag.remove(MUZZLE_KEY);
         tag.remove(MUZZLE_FACE_KEY);
+        tag.remove(FILTERER_KEY);
         tag.remove(GUN_B_KEY);
         tag.putLong(GUN_A_KEY, pos.asLong());
+        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+    }
+
+    private static void setSelectedFilterer(ItemStack stack, BlockPos pos) {
+        CompoundTag tag = tagOf(stack);
+        tag.remove(RADAR_KEY);
+        tag.remove(MUZZLE_KEY);
+        tag.remove(MUZZLE_FACE_KEY);
+        tag.remove(GUN_A_KEY);
+        tag.remove(GUN_B_KEY);
+        tag.putLong(FILTERER_KEY, pos.asLong());
         stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
     }
 
@@ -292,12 +358,19 @@ public class RadarLinkItem extends Item {
         return tag.contains(GUN_B_KEY, Tag.TAG_LONG) ? BlockPos.of(tag.getLong(GUN_B_KEY)) : null;
     }
 
+    @Nullable
+    private static BlockPos getSelectedFilterer(ItemStack stack) {
+        CompoundTag tag = tagOf(stack);
+        return tag.contains(FILTERER_KEY, Tag.TAG_LONG) ? BlockPos.of(tag.getLong(FILTERER_KEY)) : null;
+    }
+
     private static boolean hasSelection(ItemStack stack) {
         CompoundTag tag = tagOf(stack);
         return tag.contains(RADAR_KEY, Tag.TAG_LONG)
                 || tag.contains(MUZZLE_KEY, Tag.TAG_LONG)
                 || tag.contains(GUN_A_KEY, Tag.TAG_LONG)
-                || tag.contains(GUN_B_KEY, Tag.TAG_LONG);
+                || tag.contains(GUN_B_KEY, Tag.TAG_LONG)
+                || tag.contains(FILTERER_KEY, Tag.TAG_LONG);
     }
 
     private static void clearSelection(ItemStack stack) {
@@ -307,6 +380,7 @@ public class RadarLinkItem extends Item {
         tag.remove(MUZZLE_FACE_KEY);
         tag.remove(GUN_A_KEY);
         tag.remove(GUN_B_KEY);
+        tag.remove(FILTERER_KEY);
         if (tag.isEmpty()) {
             stack.remove(DataComponents.CUSTOM_DATA);
         } else {

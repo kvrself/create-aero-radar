@@ -59,6 +59,23 @@ public final class CbcFixedMounts {
         return true;
     }
 
+    public static boolean setFiring(Level level, BlockPos pos, boolean firing) {
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null) {
+            return false;
+        }
+        try {
+            Method method = be.getClass().getMethod("onRedstoneUpdate",
+                    boolean.class, boolean.class, boolean.class, boolean.class, int.class);
+            method.setAccessible(true);
+            method.invoke(be, firing, false, false, false, firing ? 15 : 0);
+            return true;
+        } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException
+                 | RuntimeException ignored) {
+            return false;
+        }
+    }
+
     public static void applyFractionalYaw(Object fixedMountBlockEntity) {
         double fractional = FRACTIONAL_YAW.getOrDefault(fixedMountBlockEntity, 0.0);
         if (Math.abs(fractional) < 1.0e-4) {

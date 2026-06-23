@@ -6,7 +6,8 @@
   "mixins": [
     "FixedCannonMountBlockEntityMixin",
     "RadarBearingBlockEntityMixin",
-    "StationaryRadarBlockEntityMixin"
+    "StationaryRadarBlockEntityMixin",
+    "SwivelBearingBlockEntityMixin"
   ],
   "injectors": {
     "defaultRequire": 1

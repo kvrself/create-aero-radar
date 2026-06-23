@@ -23,17 +23,21 @@ public class AeroRadarServerConfig extends ConfigBase {
     public final ConfigFloat extraLeadTicks = f(2.0f, 0.0f, 40.0f, "extraLeadTicks", Comments.EXTRA_LEAD);
     public final ConfigInt maxStaleTicks = i(20, 0, 100, "maxStaleTicks", Comments.MAX_STALE);
     public final ConfigBool directTargetTracking = b(true, "directTargetTracking", Comments.DIRECT_TRACK);
-    public final ConfigFloat targetVelocitySmoothing = f(0.3f, 0.05f, 1.0f, "targetVelocitySmoothing", Comments.VEL_SMOOTH);
+    public final ConfigFloat targetVelocitySmoothing = f(0.7f, 0.05f, 1.0f, "targetVelocitySmoothing", Comments.VEL_SMOOTH);
     public final ConfigBool requireRadarVisibility = b(true, "requireRadarVisibility", Comments.REQUIRE_VIS);
-    public final ConfigInt radarVisibilityTicks = i(10, 1, 200, "radarVisibilityTicks", Comments.VIS_TICKS);
-    public final ConfigFloat controllerDeadzone = f(20.0f, 0.0f, 512.0f,
+    public final ConfigInt radarVisibilityTicks = i(30, 1, 200, "radarVisibilityTicks", Comments.VIS_TICKS);
+    public final ConfigFloat controllerDeadzone = f(5.0f, 0.0f, 512.0f,
             "controllerDeadzoneBlocks", Comments.CONTROLLER_DEADZONE);
+    public final ConfigInt sableAutoTargetSeconds = i(15, 1, 600,
+            "sableAutoTargetSeconds", Comments.SABLE_AUTO_TARGET_SECONDS);
+    public final ConfigInt sableAutoTargetCooldownSeconds = i(60, 0, 3600,
+            "sableAutoTargetCooldownSeconds", Comments.SABLE_AUTO_TARGET_COOLDOWN_SECONDS);
 
     // --- Aim motion / smoothing ---
     public final ConfigGroup motion = group(0, "motion", Comments.MOTION);
     public final ConfigFloat degPerTickPerRpm = f(0.3f, 0.001f, 10.0f, "degPerTickPerRpm", Comments.DEG_PER_TICK);
     public final ConfigFloat approachFraction = f(0.6f, 0.0f, 1.0f, "approachFraction", Comments.APPROACH);
-    public final ConfigFloat speedSmoothingFine = f(0.5f, 0.01f, 1.0f, "speedSmoothingFine", Comments.SMOOTH_FINE);
+    public final ConfigFloat speedSmoothingFine = f(0.50071526f, 0.01f, 1.0f, "speedSmoothingFine", Comments.SMOOTH_FINE);
     public final ConfigFloat speedSmoothingFast = f(0.4f, 0.01f, 1.0f, "speedSmoothingFast", Comments.SMOOTH_FAST);
     public final ConfigFloat smoothingBlendDeg = f(30.0f, 1.0f, 180.0f, "smoothingBlendDeg", Comments.SMOOTH_BLEND);
     public final ConfigFloat setpointSmoothing = f(0.5f, 0.05f, 1.0f, "setpointSmoothing", Comments.SETPOINT_SMOOTH);
@@ -44,7 +48,7 @@ public class AeroRadarServerConfig extends ConfigBase {
     public final ConfigGroup parallax = group(0, "parallax", Comments.PARALLAX);
     public final ConfigBool parallaxGuns = b(true, "parallaxGuns", Comments.PARALLAX_ENABLE);
     public final ConfigFloat parallaxHalfCone = f(44.0f, 1.0f, 45.0f, "parallaxHalfConeDeg", Comments.PARALLAX_CONE);
-    public final ConfigFloat parallaxYawSign = f(1.0f, -1.0f, 1.0f, "parallaxYawSign", Comments.PARALLAX_SIGN);
+    public final ConfigFloat parallaxYawSign = f(-1.0f, -1.0f, 1.0f, "parallaxYawSign", Comments.PARALLAX_SIGN);
 
     @Override
     public String getName() {
@@ -99,6 +103,10 @@ public class AeroRadarServerConfig extends ConfigBase {
                 "measurement per tick. Raw per-tick position deltas are noisy (steps, collisions, sub-level pose",
                 "updates) and the noise is amplified by the lead solve, twitching the turret at close range.",
                 "1.0 = raw (no smoothing); lower = calmer lead but slower to react to real course changes." };
+        static final String SABLE_AUTO_TARGET_SECONDS =
+                "Auto-targeting only: seconds to keep firing at one Sable sub-level before rotating to another target.";
+        static final String SABLE_AUTO_TARGET_COOLDOWN_SECONDS =
+                "Auto-targeting only: seconds before the same Sable sub-level can be auto-picked again after rotation.";
 
         static final String MOTION = "Motion: how smoothly the bearing slews onto the aim point.";
         static final String DEG_PER_TICK =

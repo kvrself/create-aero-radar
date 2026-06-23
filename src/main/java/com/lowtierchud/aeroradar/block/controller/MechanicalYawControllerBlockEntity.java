@@ -2,8 +2,11 @@ package com.lowtierchud.aeroradar.block.controller;
 
 import com.lowtierchud.aeroradar.aim.SwivelAimMath;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
@@ -13,8 +16,23 @@ import javax.annotation.Nullable;
 /** Drives the yaw swivel bearing: world bearing on the XZ plane to the target. (Replaces {@code swivel_yaw.lua}.) */
 public class MechanicalYawControllerBlockEntity extends MechanicalAimControllerBlockEntity {
 
+    private static final int MANUAL_LOCK_BYPASS_RADIUS = 3;
+
     public MechanicalYawControllerBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state) {
         super(type, pos, state);
+    }
+
+    public static boolean shouldBypassSwivelBearingRedstoneLock(Level level, BlockPos bearingPos) {
+        for (BlockPos pos : BlockPos.betweenClosed(
+                bearingPos.offset(-MANUAL_LOCK_BYPASS_RADIUS, -MANUAL_LOCK_BYPASS_RADIUS, -MANUAL_LOCK_BYPASS_RADIUS),
+                bearingPos.offset(MANUAL_LOCK_BYPASS_RADIUS, MANUAL_LOCK_BYPASS_RADIUS, MANUAL_LOCK_BYPASS_RADIUS))) {
+            BlockEntity be = level.getBlockEntity(pos);
+            if (be instanceof MechanicalYawControllerBlockEntity controller
+                    && controller.isManualRedstoneDriving(bearingPos)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The latched face offset. A face is a BUILD property - it can't change while assembled - so it is only
@@ -127,6 +145,38 @@ public class MechanicalYawControllerBlockEntity extends MechanicalAimControllerB
     @Override
     protected boolean drivesParallaxGuns() {
         return true;
+    }
+
+    @Override
+    protected boolean hasYawAngularDeadzone() {
+        return true;
+    }
+
+    @Override
+    protected double manualRedstoneRpm() {
+        if (level == null) {
+            return 0.0;
+        }
+        int left = sideSignal(Direction.WEST);
+        int right = sideSignal(Direction.EAST);
+        return redstoneSignalToRpm(right) - redstoneSignalToRpm(left);
+    }
+
+    private int sideSignal(Direction side) {
+        BlockPos inputPos = worldPosition.relative(side);
+        Direction fromInputToController = side.getOpposite();
+        return Math.max(level.getSignal(inputPos, fromInputToController),
+                level.getDirectSignal(inputPos, fromInputToController));
+    }
+
+    private static double redstoneSignalToRpm(int signal) {
+        if (signal <= 0) {
+            return 0.0;
+        }
+        if (signal == 1) {
+            return 1.0;
+        }
+        return (signal - 1) * 16.0;
     }
 
     @Override

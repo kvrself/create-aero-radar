@@ -59,6 +59,13 @@ public final class RadarTargeting {
      */
     @Nullable
     public static Vec3 bestTrackPosition(Level level, BlockPos radarPos, Vec3 shooterOrigin, @Nullable BlockPos ownStructurePos) {
+        return bestTrackPosition(level, radarPos, shooterOrigin, ownStructurePos, null);
+    }
+
+    @Nullable
+    public static Vec3 bestTrackPosition(Level level, BlockPos radarPos, Vec3 shooterOrigin,
+                                         @Nullable BlockPos ownStructurePos,
+                                         @Nullable BallisticProfile ballisticProfile) {
         if (!(level instanceof ServerLevel serverLevel)) {
             return null;
         }
@@ -96,6 +103,7 @@ public final class RadarTargeting {
         }
 
         AeroRadarServerConfig cfg = AeroRadarConfigs.server();
+        ProjectileBallistics ballistics = ProjectileBallistics.from(cfg, ballisticProfile);
         Vec3 origin = shooterOrigin;
         long now = level.getGameTime();
 
@@ -125,7 +133,7 @@ public final class RadarTargeting {
                     CreateAeroRadar.getLogger().debug("[AeroRadar] LEAD id={} reportedVel={} derivedVel={} (blocks/tick)",
                             id, String.format("%.3f", live[1].length()), String.format("%.3f", vel.length()));
                 }
-                return interceptFrom(pos, vel, 0L, origin, cfg);
+                return interceptFrom(pos, vel, 0L, origin, cfg, ballistics);
             }
         }
         Vec3 pos = track.position();
@@ -142,7 +150,7 @@ public final class RadarTargeting {
         if (vel == null) {
             return pos;
         }
-        return interceptFrom(pos, vel, Math.max(0L, now - track.scannedTime()), origin, cfg);
+        return interceptFrom(pos, vel, Math.max(0L, now - track.scannedTime()), origin, cfg, ballistics);
     }
 
     @Nullable
@@ -171,33 +179,35 @@ public final class RadarTargeting {
      * the reported position by {@code velocity * min(ageTicks, maxStaleTicks)}, then (2) solve the deflection lead by
      * flight time, and (3) raise the returned aim point so the pitch controller compensates projectile drop.
      *
-     * <p>Create: Radars' CBC path asks the mounted cannon for the loaded round's speed/gravity/drag, solves pitch, then
-     * simulates flight to refine time-of-flight. This addon is not linked to the cannon mount, so it uses the same shape
-     * with configurable projectile constants instead of importing CBC mount logic wholesale.
+     * <p>The controller resolves a CBC/Robins {@link BallisticProfile} from the linked cannon mount before calling this
+     * method. When present, that detected round/barrel profile supplies speed, gravity, drag and max flight time for
+     * both lead and drop; the server config constants are only the fallback when no cannon profile can be read.
      *
      * @param origin shooter reference point (the radar, adjacent to the turret) - the lead is computed from here
      */
-    private static Vec3 interceptFrom(Vec3 pos, Vec3 vel, long ageTicks, Vec3 origin, AeroRadarServerConfig cfg) {
+    private static Vec3 interceptFrom(Vec3 pos, Vec3 vel, long ageTicks, Vec3 origin, AeroRadarServerConfig cfg,
+                                      ProjectileBallistics ballistics) {
         // 1) Stale-scan compensation (none for live data, ageTicks == 0).
         Vec3 current = pos.add(vel.scale(Math.min(ageTicks, cfg.maxStaleTicks.get().longValue())));
 
         // 2) Deflection solve: t is re-measured against the drop-corrected aim point each pass.
-        double speed = Math.max(1.0e-3, cfg.projectileSpeed.getF());
+        double speed = Math.max(1.0e-3, ballistics.speed);
         double t = origin.distanceTo(current) / speed;
         int iterations = cfg.interceptIterations.get();
         Vec3 aim = current;
         for (int i = 0; i < iterations; i++) {
             Vec3 targetAtImpact = current.add(vel.scale(t + cfg.extraLeadTicks.getF()));
-            aim = compensateProjectileDrop(origin, targetAtImpact, speed, cfg);
-            t = estimateFlightTicks(origin, targetAtImpact, aim, speed, cfg);
+            aim = compensateProjectileDrop(origin, targetAtImpact, speed, cfg, ballistics);
+            t = estimateFlightTicks(origin, targetAtImpact, aim, speed, cfg, ballistics);
         }
         return aim;
     }
 
     /** Return an aim point whose geometric pitch is the CBC-style ballistic pitch solution for {@code target}. */
-    private static Vec3 compensateProjectileDrop(Vec3 origin, Vec3 target, double speed, AeroRadarServerConfig cfg) {
+    private static Vec3 compensateProjectileDrop(Vec3 origin, Vec3 target, double speed, AeroRadarServerConfig cfg,
+                                                 ProjectileBallistics ballistics) {
         if (!cfg.ballisticDropCompensation.get()
-                || Math.abs(cfg.projectileGravity.getF()) < 1.0e-6 && cfg.projectileDrag.getF() <= 1.0e-6) {
+                || Math.abs(ballistics.gravity) < 1.0e-6 && ballistics.drag <= 1.0e-6) {
             return target;
         }
 
@@ -207,15 +217,16 @@ public final class RadarTargeting {
         }
 
         double directPitch = Math.atan2(target.y - origin.y, horizontal);
-        double pitch = solveBallisticPitch(origin, target, speed, cfg, directPitch);
+        double pitch = solveBallisticPitch(origin, target, speed, cfg, ballistics, directPitch);
         return new Vec3(target.x, origin.y + Math.tan(pitch) * horizontal, target.z);
     }
 
-    private static double estimateFlightTicks(Vec3 origin, Vec3 target, Vec3 aim, double speed, AeroRadarServerConfig cfg) {
+    private static double estimateFlightTicks(Vec3 origin, Vec3 target, Vec3 aim, double speed,
+                                              AeroRadarServerConfig cfg, ProjectileBallistics ballistics) {
         if (!cfg.ballisticDropCompensation.get()) {
             return origin.distanceTo(target) / speed;
         }
-        return simulateProjectileToHorizontalRange(origin, target, aim, speed, cfg).ticks;
+        return simulateProjectileToHorizontalRange(origin, target, aim, speed, ballistics).ticks;
     }
 
     /**
@@ -223,7 +234,7 @@ public final class RadarTargeting {
      * the projectile has crossed the target's horizontal range; pitch compensation only needs the height there.
      */
     private static FlightSample simulateProjectileToHorizontalRange(Vec3 origin, Vec3 target, Vec3 aim,
-                                                                    double speed, AeroRadarServerConfig cfg) {
+                                                                    double speed, ProjectileBallistics ballistics) {
         Vec3 dir = aim.subtract(origin);
         if (dir.lengthSqr() < 1.0e-9) {
             return new FlightSample(0, origin);
@@ -236,7 +247,7 @@ public final class RadarTargeting {
 
         Vec3 position = origin;
         Vec3 projectileVelocity = dir.normalize().scale(speed);
-        int maxTicks = cfg.maxFlightTicks.get();
+        int maxTicks = ballistics.maxFlightTicks;
         for (int tick = 1; tick <= maxTicks; tick++) {
             Vec3 previous = position;
             position = position.add(projectileVelocity);
@@ -249,7 +260,7 @@ public final class RadarTargeting {
                 return new FlightSample(tick - 1 + alpha, previous.lerp(position, alpha));
             }
 
-            projectileVelocity = applyProjectileForces(projectileVelocity, cfg);
+            projectileVelocity = applyProjectileForces(projectileVelocity, ballistics);
             if (projectileVelocity.lengthSqr() < 1.0e-8) {
                 return new FlightSample(tick, position);
             }
@@ -257,13 +268,13 @@ public final class RadarTargeting {
         return new FlightSample(maxTicks, position);
     }
 
-    private static Vec3 applyProjectileForces(Vec3 velocity, AeroRadarServerConfig cfg) {
-        Vec3 next = velocity.add(0.0, cfg.projectileGravity.getF(), 0.0);
-        double drag = cfg.projectileDrag.getF();
+    private static Vec3 applyProjectileForces(Vec3 velocity, ProjectileBallistics ballistics) {
+        Vec3 next = velocity.add(0.0, ballistics.gravity, 0.0);
+        double drag = ballistics.drag;
         if (drag <= 0.0) {
             return next;
         }
-        if (!cfg.projectileQuadraticDrag.get()) {
+        if (!ballistics.quadraticDrag) {
             return next.scale(clamp01(1.0 - drag));
         }
         double length = next.length();
@@ -274,7 +285,8 @@ public final class RadarTargeting {
     }
 
     private static double solveBallisticPitch(Vec3 origin, Vec3 target, double speed,
-                                              AeroRadarServerConfig cfg, double fallbackPitch) {
+                                              AeroRadarServerConfig cfg, ProjectileBallistics ballistics,
+                                              double fallbackPitch) {
         double horizontal = horizontalDistance(origin, target);
         double targetY = target.y - origin.y;
         double low = Math.toRadians(-89.0);
@@ -284,14 +296,14 @@ public final class RadarTargeting {
         double bestPitch = fallbackPitch;
         double bestError = Double.POSITIVE_INFINITY;
         double prevPitch = low;
-        double prevValue = pitchError(origin, target, horizontal, targetY, speed, cfg, prevPitch);
+        double prevValue = pitchError(origin, target, horizontal, targetY, speed, ballistics, prevPitch);
         if (Double.isFinite(prevValue)) {
             bestError = Math.abs(prevValue);
             bestPitch = prevPitch;
         }
 
         for (double pitch = low + step; pitch <= high + 1.0e-9; pitch += step) {
-            double value = pitchError(origin, target, horizontal, targetY, speed, cfg, pitch);
+            double value = pitchError(origin, target, horizontal, targetY, speed, ballistics, pitch);
             if (!Double.isFinite(value)) {
                 continue;
             }
@@ -301,7 +313,7 @@ public final class RadarTargeting {
                 bestPitch = pitch;
             }
             if (Double.isFinite(prevValue) && prevValue * value <= 0.0) {
-                return bisectPitch(origin, target, horizontal, targetY, speed, cfg, prevPitch, pitch);
+                return bisectPitch(origin, target, horizontal, targetY, speed, ballistics, prevPitch, pitch);
             }
             prevPitch = pitch;
             prevValue = value;
@@ -310,11 +322,11 @@ public final class RadarTargeting {
     }
 
     private static double bisectPitch(Vec3 origin, Vec3 target, double horizontal, double targetY, double speed,
-                                      AeroRadarServerConfig cfg, double low, double high) {
-        double lowValue = pitchError(origin, target, horizontal, targetY, speed, cfg, low);
+                                      ProjectileBallistics ballistics, double low, double high) {
+        double lowValue = pitchError(origin, target, horizontal, targetY, speed, ballistics, low);
         for (int i = 0; i < 48; i++) {
             double mid = (low + high) * 0.5;
-            double midValue = pitchError(origin, target, horizontal, targetY, speed, cfg, mid);
+            double midValue = pitchError(origin, target, horizontal, targetY, speed, ballistics, mid);
             if (!Double.isFinite(midValue)) {
                 high = mid;
                 continue;
@@ -333,11 +345,11 @@ public final class RadarTargeting {
     }
 
     private static double pitchError(Vec3 origin, Vec3 target, double horizontal, double targetY, double speed,
-                                     AeroRadarServerConfig cfg, double pitch) {
-        double y = cfg.projectileQuadraticDrag.get()
-                ? simulatedProjectileYAtPitch(origin, target, horizontal, speed, cfg, pitch)
-                : projectileYAtLinearDrag(speed, horizontal, cfg.projectileDrag.getF(),
-                pitch, Math.abs(cfg.projectileGravity.getF()));
+                                     ProjectileBallistics ballistics, double pitch) {
+        double y = ballistics.quadraticDrag
+                ? simulatedProjectileYAtPitch(origin, target, horizontal, speed, ballistics, pitch)
+                : projectileYAtLinearDrag(speed, horizontal, ballistics.drag,
+                pitch, Math.abs(ballistics.gravity));
         return y - targetY;
     }
 
@@ -367,11 +379,31 @@ public final class RadarTargeting {
     }
 
     private static double simulatedProjectileYAtPitch(Vec3 origin, Vec3 target, double horizontal, double speed,
-                                                      AeroRadarServerConfig cfg, double pitch) {
+                                                      ProjectileBallistics ballistics, double pitch) {
         double scale = horizontal <= 1.0e-6 ? 0.0 : 1.0 / horizontal;
         Vec3 horizontalDir = new Vec3((target.x - origin.x) * scale, 0.0, (target.z - origin.z) * scale);
         Vec3 aim = origin.add(horizontalDir.scale(horizontal)).add(0.0, Math.tan(pitch) * horizontal, 0.0);
-        return simulateProjectileToHorizontalRange(origin, target, aim, speed, cfg).position.y - origin.y;
+        return simulateProjectileToHorizontalRange(origin, target, aim, speed, ballistics).position.y - origin.y;
+    }
+
+    private record ProjectileBallistics(double speed, double gravity, double drag, boolean quadraticDrag,
+                                        int maxFlightTicks) {
+        static ProjectileBallistics from(AeroRadarServerConfig cfg, @Nullable BallisticProfile profile) {
+            if (profile == null || profile.speed() <= 1.0e-6) {
+                return new ProjectileBallistics(
+                        cfg.projectileSpeed.getF(),
+                        cfg.projectileGravity.getF(),
+                        cfg.projectileDrag.getF(),
+                        cfg.projectileQuadraticDrag.get(),
+                        cfg.maxFlightTicks.get());
+            }
+            return new ProjectileBallistics(
+                    profile.speed(),
+                    profile.gravity(),
+                    profile.drag(),
+                    profile.quadraticDrag(),
+                    profile.maxFlightTicks());
+        }
     }
 
     private static double horizontalDistance(Vec3 a, Vec3 b) {
@@ -601,6 +633,27 @@ public final class RadarTargeting {
         }
         SubLevelAccess ownShip = shipCarrying(level, ownStructurePos);
         return ownShip != null && ownShip.getUniqueId().toString().equals(id);
+    }
+
+    public static boolean isOwnStructureId(Level level, String id, @Nullable BlockPos radarPos,
+                                           @Nullable BlockPos... ownStructurePositions) {
+        if (!(level instanceof ServerLevel serverLevel)) {
+            return false;
+        }
+        SubLevelAccess radarShip = shipCarrying(serverLevel, radarPos);
+        if (radarShip != null && radarShip.getUniqueId().toString().equals(id)) {
+            return true;
+        }
+        if (ownStructurePositions == null) {
+            return false;
+        }
+        for (BlockPos pos : ownStructurePositions) {
+            SubLevelAccess ownShip = shipCarrying(serverLevel, pos);
+            if (ownShip != null && ownShip.getUniqueId().toString().equals(id)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** True when the network's selected target IS the turret's own structure - shown by the status report. */

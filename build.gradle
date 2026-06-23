@@ -55,6 +55,11 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 configurations {
     runtimeClasspath.extendsFrom localRuntime
+    configureEach {
+        // Sable 1.2.1 declares this with a dynamic Maven range ([1.6.0,)), but the companion artifact is no longer
+        // published in the remote repositories. Use the vendored jar below instead of forcing metadata lookup.
+        exclude group: "dev.ryanhcode.sable-companion", module: "sable-companion-common-${minecraft_version}"
+    }
 }
 
 repositories {
@@ -75,6 +80,8 @@ repositories {
 }
 
 dependencies {
+    def sableCompanionJar = files("lib/sable-companion-common-${minecraft_version}-${sable_companion_version}.jar")
+
     // --- Create + its API stack (kinetics base classes, Registrate, Ponder, Flywheel) ---
     compileOnly("com.simibubi.create:create-${minecraft_version}:${create_version}:slim") { transitive = false }
     localRuntime("com.simibubi.create:create-${minecraft_version}:${create_version}") { transitive = false }
@@ -90,6 +97,8 @@ dependencies {
     localRuntime("foundry.veil:veil-neoforge-${minecraft_version}:${veil_version}")
     compileOnly("dev.ryanhcode.sable:sable-neoforge-${minecraft_version}:${sable_version}") { exclude group: "foundry.veil" }
     localRuntime("dev.ryanhcode.sable:sable-neoforge-${minecraft_version}:${sable_version}")
+    compileOnly(sableCompanionJar)
+    localRuntime(sableCompanionJar)
     compileOnly("dev.simulated_team.simulated:simulated-neoforge-${minecraft_version}:${simulated_version}")
     localRuntime("dev.simulated_team.simulated:simulated-neoforge-${minecraft_version}:${simulated_version}")
     compileOnly("dev.ryanhcode.offroad:offroad-neoforge-${minecraft_version}:${offroad_version}")

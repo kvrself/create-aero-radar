@@ -4,17 +4,30 @@ import com.lowtierchud.aeroradar.CreateAeroRadar;
 import com.lowtierchud.aeroradar.aim.SwivelAimMath;
 import com.lowtierchud.aeroradar.config.AeroRadarConfigs;
 import com.lowtierchud.aeroradar.config.AeroRadarServerConfig;
+import com.lowtierchud.aeroradar.link.BallisticProfile;
 import com.lowtierchud.aeroradar.link.CbcFixedMounts;
+import com.lowtierchud.aeroradar.link.CbcBallisticsResolver;
+import com.lowtierchud.aeroradar.link.RadarAutoTargetBridge;
 import com.lowtierchud.aeroradar.link.RadarTargeting;
+import com.mojang.blaze3d.vertex.PoseStack;
 import com.happysg.radar.compat.vs2.SableUtils;
 import com.simibubi.create.content.kinetics.base.GeneratingKineticBlockEntity;
 import com.simibubi.create.content.kinetics.base.IRotate;
 import com.simibubi.create.content.kinetics.base.RotatedPillarKineticBlock;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
+import com.simibubi.create.foundation.blockEntity.behaviour.BlockEntityBehaviour;
+import com.simibubi.create.foundation.blockEntity.behaviour.BehaviourType;
+import com.simibubi.create.foundation.blockEntity.behaviour.ValueSettingsBoard;
+import com.simibubi.create.foundation.blockEntity.behaviour.ValueSettingsFormatter;
+import com.simibubi.create.foundation.blockEntity.behaviour.ValueBoxTransform;
+import com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour;
+import dev.engine_room.flywheel.lib.transform.TransformStack;
 import dev.simulated_team.simulated.content.blocks.swivel_bearing.SwivelBearingBlockEntity;
+import dev.simulated_team.simulated.content.blocks.swivel_bearing.SwivelBearingBlockEntity.LockingSetting;
 import dev.simulated_team.simulated.service.SimConfigService;
 import dev.ryanhcode.sable.companion.SubLevelAccess;
 import dev.ryanhcode.sable.sublevel.system.SubLevelPhysicsSystem;
+import net.createmod.catnip.math.VecHelper;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -22,9 +35,12 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
@@ -50,6 +66,8 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
     private double trimDeg = 0.0;       // OFFSET
     private double minDeg = 0.0;        // arc limit lo (min == max -> full circle)
     private double maxDeg = 0.0;        // arc limit hi
+    private double yawDeadzoneMinDeg = 0.0; // yaw-only active arc lower cutoff, relative to returnAngleDeg
+    private double yawDeadzoneMaxDeg = 0.0; // yaw-only active arc upper cutoff, relative to returnAngleDeg
     private double tolDeg = 0.25;       // settle band
     @Nullable
     private BlockPos pivotOffset = null;       // controller -> bearing axis (the Lua PIVOT); null = use bearing center
@@ -72,6 +90,12 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
     private double smoothedDesired = Double.NaN; // low-passed aim angle, kills setpoint jitter (esp. close-range pitch)
     private double prevDesired = Double.NaN;    // last tick's desired bearing angle, for the feed-forward rate term
     private double prevCurrent = Double.NaN;    // last tick's bearing angle, to measure how the ANGLE (not just the cog) responded
+    private double returnAngleDeg = Double.NaN; // bearing angle captured before target tracking; no-target homing returns here
+    private boolean wasTrackingTarget = false;  // transition detector for capturing returnAngleDeg once per lock
+    private boolean wasManualRedstone = false;  // manual yaw changes become the new rest angle when redstone releases
+    @Nullable
+    private BlockPos manuallyUnlockedBearingPos = null;
+    private int manualOriginalBearingLockValue = -1;
     private double lastInputSign = 1.0;         // sticky aim-orientation sign, so wobbling input power can't chatter it
     private double driveSign = -1.0;            // loop parity (b*m): the sign that makes the bearing ANGLE move toward target; auto-measured per build, persisted
     private float lastCommanded = 0f;           // last speed we generated, used to measure how the bearing actually responded
@@ -88,6 +112,10 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
     private String lastLoopState = "not ticked yet";
     private double lastDesiredDeg = Double.NaN;
     private double lastErrDeg = Double.NaN;
+    @Nullable
+    private BallisticProfile lastBallisticProfile = null;
+    @Nullable
+    private String lastBallisticsMountSignature = null;
     @Nullable
     private Vec3 lastLoopTarget = null;
 
@@ -161,6 +189,52 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         return false;
     }
 
+    protected boolean hasYawAngularDeadzone() {
+        return false;
+    }
+
+    protected double manualRedstoneRpm() {
+        return 0.0;
+    }
+
+    public boolean isManualRedstoneDriving(BlockPos bearingPos) {
+        return wasManualRedstone && bearingPos.equals(cachedBearingPos);
+    }
+
+    @Override
+    public void addBehaviours(List<BlockEntityBehaviour> behaviours) {
+        super.addBehaviours(behaviours);
+        if (!hasYawAngularDeadzone()) {
+            return;
+        }
+
+        ScrollValueBehaviour lower = new NamedScrollValueBehaviour(
+                Component.translatable("block.create_aero_radar.mechanical_yaw_controller.yaw_deadzone_lower"),
+                this, new YawDeadzoneValueBox(true), "YawDeadzoneLower", "yaw_deadzone_lower", 1, 0, 180)
+                .between(0, 180)
+                .withFormatter(value -> value + "°")
+                .withCallback(value -> {
+                    yawDeadzoneMinDeg = value;
+                    setChanged();
+                    notifyUpdate();
+                });
+        lower.value = (int) Math.round(SwivelAimMath.wrap360(yawDeadzoneMinDeg));
+        behaviours.add(lower);
+
+        ScrollValueBehaviour upper = new NamedScrollValueBehaviour(
+                Component.translatable("block.create_aero_radar.mechanical_yaw_controller.yaw_deadzone_upper"),
+                this, new YawDeadzoneValueBox(false), "YawDeadzoneUpper", "yaw_deadzone_upper", 2, 180, 360)
+                .between(180, 360)
+                .withFormatter(value -> value + "°")
+                .withCallback(value -> {
+                    yawDeadzoneMaxDeg = value;
+                    setChanged();
+                    notifyUpdate();
+                });
+        upper.value = Math.max(180, (int) Math.round(SwivelAimMath.wrap360(yawDeadzoneMaxDeg)));
+        behaviours.add(upper);
+    }
+
     @Override
     public void tick() {
         super.tick();
@@ -186,15 +260,17 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         double inputSign = lastInputSign;
         Vec3 pivotOrigin = bearing == null ? worldPosition.getCenter() : aimPivot(bearing);
         Vec3 projectileOrigin = projectileOrigin(pivotOrigin);
+        BallisticProfile ballisticProfile = cachedBallistics(projectileOrigin, cfg);
         // The point the aim angle is measured from. Yaw uses the rotation axis (not the muzzle), so the deadzone's
         // overhead-hold must be centered there too: the singularity that makes the heading whirl is at the axis, so
         // hold whenever the target is within the deadzone radius of THIS point. Ballistics still use the muzzle below.
         Vec3 aimOrigin = aimAngleOrigin(pivotOrigin, projectileOrigin);
+        RadarAutoTargetBridge.ensureAutoTarget(level, linkedRadarPos, this, pivotOrigin, projectileOrigin,
+                linkedMuzzlePos, parallaxGunA, parallaxGunB);
         Vec3 target = (linkedRadarPos != null)
-                ? RadarTargeting.bestTrackPosition(level, linkedRadarPos, projectileOrigin, linkedMuzzlePos) : null;
-        if (target != null && isInsideDeadzone(aimOrigin, target, cfg)) {
-            target = null;
-        }
+                ? RadarTargeting.bestTrackPosition(level, linkedRadarPos, projectileOrigin, linkedMuzzlePos,
+                ballisticProfile) : null;
+        boolean targetInDeadzone = target != null && isInsideDeadzone(aimOrigin, target, cfg);
 
         // Diagnostics: enable debug logging for this class to see link/target state without spamming server logs.
         if (level.getGameTime() % 20 == 0 && CreateAeroRadar.getLogger().isDebugEnabled()) {
@@ -206,11 +282,43 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
             }
         }
 
-        // Need a bearing, real player power, and a target - otherwise hold. Ease the drive down to a stop rather than
-        // cutting it dead (smooth), and forget the target's last angle so re-acquiring doesn't fire a feed-forward kick.
-        if (bearing == null || powerRpm <= 0.0 || target == null) {
+        double manualRpm = manualRedstoneRpm();
+        if (manualRpm != 0.0 && bearing != null) {
+            unlockBearingWhileManual(bearing);
+            returnAngleDeg = SwivelAimMath.wrap360(bearing.getTargetAngleDegrees());
+            wasTrackingTarget = false;
+            wasManualRedstone = true;
+            lastLoopState = "manual redstone";
+            lastLoopTarget = target;
+            lastDesiredDeg = Double.NaN;
+            lastErrDeg = Double.NaN;
+            driveParallaxGuns(null, cfg);
+            prevDesired = Double.NaN;
+            prevCurrent = Double.NaN;
+            smoothedDesired = Double.NaN;
+            smoothedRpm = manualRpm;
+            float commanded = (float) (driveSign * manualRpm);
+            commandSpeed(commanded);
+            lastCommanded = commanded;
+            return;
+        }
+        if (wasManualRedstone) {
+            wasManualRedstone = false;
+            restoreManualBearingLock();
+            if (bearing != null) {
+                returnAngleDeg = SwivelAimMath.wrap360(bearing.getTargetAngleDegrees());
+            }
+            wasTrackingTarget = false;
+            prevDesired = Double.NaN;
+            prevCurrent = Double.NaN;
+            smoothedDesired = Double.NaN;
+        }
+
+        // Need a bearing and real player power. A target inside the close/overhead deadzone is still a target, so hold
+        // the current bearing angle instead of returning to the pre-lock angle; only a truly missing target homes.
+        if (bearing == null || powerRpm <= 0.0 || targetInDeadzone) {
             lastLoopState = bearing == null ? "holding: no bearing"
-                    : powerRpm <= 0.0 ? "holding: no input power" : "holding: no target";
+                    : powerRpm <= 0.0 ? "holding: no input power" : "holding: target in deadzone";
             lastLoopTarget = target;
             lastDesiredDeg = Double.NaN;
             lastErrDeg = Double.NaN;
@@ -226,27 +334,57 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
             return;
         }
 
-        // Aim in the bearing's OWN base frame: rotate the world aim direction into the sub-level the controller rides,
-        // so a tilted/spinning carrier doesn't throw the setpoint off (the bearing integrates its angle in that frame).
-        Vec3 localDirToTarget = toCarrierLocalDir(target.subtract(aimOrigin));
-        double aimAngle = desiredAimAngleDeg(localDirToTarget);
-        driveParallaxGuns(target, cfg);
         // The bearing only lets its commanded angle change as fast as its cog spins, so we drive it kinetically (like
         // the Lua's gearshift fed the cog).
         double current = bearing.getTargetAngleDegrees();
-        // The input shaft's spin direction (inputSign) flips the world->bearing mapping, so reversing the rotation
-        // source in-game mirrors the aim convention. It folds into the setpoint (not the drive) so the loop stays
-        // stable - flipping the drive instead would chase the 180-degree antipode.
-        double signEff = sign * inputSign;
-        // Muzzle-defined forward: the muzzle marker picks WHICH face of the structure tracks the target, instead of
-        // the assembly-time default. The offset compares where the legacy forward points (from the bearing angle)
-        // with where the muzzle physically sits - only measurable lag-free near convergence (lastErrDeg is still
-        // LAST tick's error here), so the hook latches its value between clean measurements.
-        boolean faceMeasureSteady = !Double.isNaN(lastErrDeg) && Math.abs(lastErrDeg) <= FACE_MEASURE_MAX_ERR_DEG;
-        aimAngle = SwivelAimMath.wrap360(aimAngle - forwardFaceOffsetDeg(
-                SwivelAimMath.wrap360(current * signEff - trimDeg), pivotOrigin, projectileOrigin, faceMeasureSteady));
-        double rawDesired = SwivelAimMath.clampToArc(
-                SwivelAimMath.toBearingFrame(aimAngle, signEff, trimDeg), minDeg, maxDeg);
+        boolean homing = target == null;
+        double rawDesired;
+        if (homing) {
+            driveParallaxGuns(null, cfg);
+            rawDesired = SwivelAimMath.clampToArc(
+                    Double.isNaN(returnAngleDeg) ? SwivelAimMath.wrap360(current) : returnAngleDeg,
+                    minDeg, maxDeg);
+        } else {
+            if (!wasTrackingTarget) {
+                returnAngleDeg = SwivelAimMath.wrap360(current);
+            }
+            // Aim in the bearing's OWN base frame: rotate the world aim direction into the sub-level the controller
+            // rides, so a tilted/spinning carrier doesn't throw the setpoint off (the bearing integrates its angle in
+            // that frame).
+            Vec3 localDirToTarget = toCarrierLocalDir(target.subtract(aimOrigin));
+            double aimAngle = desiredAimAngleDeg(localDirToTarget);
+            driveParallaxGuns(target, cfg);
+            // The input shaft's spin direction (inputSign) flips the world->bearing mapping, so reversing the rotation
+            // source in-game mirrors the aim convention. It folds into the setpoint (not the drive) so the loop stays
+            // stable - flipping the drive instead would chase the 180-degree antipode.
+            double signEff = sign * inputSign;
+            // Muzzle-defined forward: the muzzle marker picks WHICH face of the structure tracks the target, instead
+            // of the assembly-time default. The offset compares where the legacy forward points (from the bearing
+            // angle) with where the muzzle physically sits - only measurable lag-free near convergence (lastErrDeg is
+            // still LAST tick's error here), so the hook latches its value between clean measurements.
+            boolean faceMeasureSteady = !Double.isNaN(lastErrDeg) && Math.abs(lastErrDeg) <= FACE_MEASURE_MAX_ERR_DEG;
+            aimAngle = SwivelAimMath.wrap360(aimAngle - forwardFaceOffsetDeg(
+                    SwivelAimMath.wrap360(current * signEff - trimDeg), pivotOrigin, projectileOrigin, faceMeasureSteady));
+            double unclampedDesired = SwivelAimMath.toBearingFrame(aimAngle, signEff, trimDeg);
+            rawDesired = SwivelAimMath.clampToArc(unclampedDesired, minDeg, maxDeg);
+            if (isInYawAngularDeadzone(unclampedDesired) || isClampedByYawLimits(unclampedDesired, rawDesired)) {
+                RadarAutoTargetBridge.rejectCurrentAutoTarget(level, linkedRadarPos, this);
+                lastLoopState = "holding: target in yaw angular deadzone";
+                lastLoopTarget = target;
+                lastDesiredDeg = Double.NaN;
+                lastErrDeg = Double.NaN;
+                driveParallaxGuns(null, cfg);
+                prevDesired = Double.NaN;
+                prevCurrent = Double.NaN;
+                smoothedDesired = Double.NaN;
+                smoothedRpm += cfg.speedSmoothingFast.getF() * (0.0 - smoothedRpm);
+                if (Math.abs(smoothedRpm) < 0.05) smoothedRpm = 0.0;
+                float held = (float) (driveSign * smoothedRpm);
+                commandSpeed(held);
+                lastCommanded = held;
+                return;
+            }
+        }
         // Low-pass the AIM ANGLE before the loop reads it. Close-range elevation (pitch) is hypersensitive to the
         // radar's stepped/extrapolated target position, and the feed-forward term differentiates the setpoint - so raw
         // jitter gets amplified into the command. Smoothing here removes it; feed-forward + the velocity lead still
@@ -259,7 +397,7 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         }
         double desired = smoothedDesired;
         double err = SwivelAimMath.shortestDelta(SwivelAimMath.wrap360(current), SwivelAimMath.wrap360(desired));
-        lastLoopState = "aiming";
+        lastLoopState = homing ? "homing: no target" : "aiming";
         lastLoopTarget = target;
         lastDesiredDeg = desired;
         lastErrDeg = err;
@@ -331,6 +469,87 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         }
 
         commandSpeed(commanded);
+        wasTrackingTarget = !homing;
+        if (homing) {
+            prevDesired = Double.NaN;
+            smoothedDesired = Double.NaN;
+        }
+    }
+
+    private void unlockBearingWhileManual(SwivelBearingBlockEntity bearing) {
+        ScrollValueBehaviour lock = bearing.getBehaviour(ScrollValueBehaviour.TYPE);
+        if (lock == null) {
+            return;
+        }
+        // Simulated's enum names describe the unpowered default. LOCKED_DEFAULT unlocks while redstone is present.
+        int unlockedWhilePowered = LockingSetting.LOCKED_DEFAULT.ordinal();
+        if (manuallyUnlockedBearingPos == null) {
+            manuallyUnlockedBearingPos = bearing.getBlockPos().immutable();
+            manualOriginalBearingLockValue = lock.getValue();
+        }
+        if (lock.getValue() != unlockedWhilePowered) {
+            lock.setValue(unlockedWhilePowered);
+        }
+    }
+
+    private void restoreManualBearingLock() {
+        if (level == null || manuallyUnlockedBearingPos == null || manualOriginalBearingLockValue < 0) {
+            manuallyUnlockedBearingPos = null;
+            manualOriginalBearingLockValue = -1;
+            return;
+        }
+        if (level.getBlockEntity(manuallyUnlockedBearingPos) instanceof SwivelBearingBlockEntity bearing) {
+            ScrollValueBehaviour lock = bearing.getBehaviour(ScrollValueBehaviour.TYPE);
+            if (lock != null && lock.getValue() == LockingSetting.LOCKED_DEFAULT.ordinal()) {
+                lock.setValue(manualOriginalBearingLockValue);
+            }
+        }
+        manuallyUnlockedBearingPos = null;
+        manualOriginalBearingLockValue = -1;
+    }
+
+    private boolean isInYawAngularDeadzone(double desiredBearingDeg) {
+        return isInYawAngularDeadzone(desiredBearingDeg, returnAngleDeg);
+    }
+
+    private boolean isInYawAngularDeadzone(double desiredBearingDeg, double referenceAngleDeg) {
+        if (!hasYawAngularDeadzone() || Double.isNaN(referenceAngleDeg)) {
+            return false;
+        }
+        double lo = SwivelAimMath.wrap360(yawDeadzoneMinDeg);
+        double hi = SwivelAimMath.wrap360(yawDeadzoneMaxDeg);
+        if (hi <= lo) {
+            return false;
+        }
+
+        double visualAngle = SwivelAimMath.wrap360(desiredBearingDeg - referenceAngleDeg + 180.0);
+        return visualAngle < lo || visualAngle > hi;
+    }
+
+    public boolean isAutoTargetCandidateBlocked(Vec3 pivotOrigin, Vec3 projectileOrigin, Vec3 target) {
+        if (!hasYawAngularDeadzone()) {
+            return false;
+        }
+        double referenceAngle = returnAngleDeg;
+        if (Double.isNaN(referenceAngle)) {
+            SwivelBearingBlockEntity bearing = findAdjacentBearing();
+            if (bearing == null) {
+                return false;
+            }
+            referenceAngle = SwivelAimMath.wrap360(bearing.getTargetAngleDegrees());
+        }
+        Vec3 aimOrigin = aimAngleOrigin(pivotOrigin, projectileOrigin);
+        Vec3 localDirToTarget = toCarrierLocalDir(target.subtract(aimOrigin));
+        double aimAngle = desiredAimAngleDeg(localDirToTarget);
+        double desired = SwivelAimMath.toBearingFrame(aimAngle, sign * lastInputSign, trimDeg);
+        double clamped = SwivelAimMath.clampToArc(desired, minDeg, maxDeg);
+        return isInYawAngularDeadzone(desired, referenceAngle) || isClampedByYawLimits(desired, clamped);
+    }
+
+    private boolean isClampedByYawLimits(double desiredDeg, double clampedDeg) {
+        return hasYawAngularDeadzone()
+                && Math.abs(SwivelAimMath.shortestDelta(
+                SwivelAimMath.wrap360(desiredDeg), SwivelAimMath.wrap360(clampedDeg))) > 1.0e-3;
     }
 
     /** Controller this far (blocks, horizontal) from its radar can only be in a Sable sub-level, not the world. */
@@ -408,11 +627,13 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
     private void driveParallaxGuns(@Nullable Vec3 target, AeroRadarServerConfig cfg) {
         if (!drivesParallaxGuns() || level == null || !cfg.parallaxGuns.get()
                 || parallaxGunA == null || parallaxGunB == null) {
+            setParallaxGunsFiring(false);
             return;
         }
         if (target == null) {
             CbcFixedMounts.setYawAdjustment(level, parallaxGunA, 0.0);
             CbcFixedMounts.setYawAdjustment(level, parallaxGunB, 0.0);
+            setParallaxGunsFiring(false);
             return;
         }
 
@@ -423,6 +644,7 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         if (!RadarTargeting.isWorldFrame(level, gunA) || !RadarTargeting.isWorldFrame(level, gunB)) {
             CbcFixedMounts.setYawAdjustment(level, parallaxGunA, 0.0);
             CbcFixedMounts.setYawAdjustment(level, parallaxGunB, 0.0);
+            setParallaxGunsFiring(false);
             return;
         }
         Vec3 midpoint = gunA.add(gunB).scale(0.5);
@@ -443,10 +665,20 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         if (Math.abs(correctionA) > halfCone || Math.abs(correctionB) > halfCone) {
             CbcFixedMounts.setYawAdjustment(level, parallaxGunA, 0.0);
             CbcFixedMounts.setYawAdjustment(level, parallaxGunB, 0.0);
+            setParallaxGunsFiring(false);
             return;
         }
         CbcFixedMounts.setYawAdjustment(level, parallaxGunA, correctionA);
         CbcFixedMounts.setYawAdjustment(level, parallaxGunB, correctionB);
+        setParallaxGunsFiring(true);
+    }
+
+    private void setParallaxGunsFiring(boolean firing) {
+        if (level == null || parallaxGunA == null || parallaxGunB == null) {
+            return;
+        }
+        CbcFixedMounts.setFiring(level, parallaxGunA, firing);
+        CbcFixedMounts.setFiring(level, parallaxGunB, firing);
     }
 
     private static double parallaxCorrection(double mainYaw, Vec3 gun, Vec3 target, AeroRadarServerConfig cfg) {
@@ -601,6 +833,18 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
                 lastLoopTarget == null ? "none"
                         : String.format("%.0f, %.0f, %.0f", lastLoopTarget.x, lastLoopTarget.y, lastLoopTarget.z))
                 .withStyle(ChatFormatting.GRAY));
+        if (lastBallisticProfile != null) {
+            lines.add(Component.translatable("item.create_aero_radar.radar_link.status_ballistics_cbc",
+                    String.format("%.2f", lastBallisticProfile.speed()),
+                    lastBallisticProfile.barrelLength(),
+                    String.format("%.4f", lastBallisticProfile.gravity()),
+                    String.format("%.5f", lastBallisticProfile.drag()),
+                    lastBallisticProfile.source()).withStyle(ChatFormatting.GREEN));
+        } else {
+            lines.add(Component.translatable("item.create_aero_radar.radar_link.status_ballistics_config",
+                    String.format("%.2f", AeroRadarConfigs.server().projectileSpeed.getF()))
+                    .withStyle(ChatFormatting.YELLOW));
+        }
         double power = availablePower();
         if (power != 0.0) {
             lines.add(Component.translatable("item.create_aero_radar.radar_link.status_power",
@@ -614,7 +858,9 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
                     .withStyle(ChatFormatting.RED));
         } else if (level != null) {
             Vec3 origin = projectileOrigin(bearing == null ? worldPosition.getCenter() : aimPivot(bearing));
-            Vec3 target = RadarTargeting.bestTrackPosition(level, linkedRadarPos, origin, linkedMuzzlePos);
+            BallisticProfile ballisticProfile = cachedBallistics(origin, AeroRadarConfigs.server());
+            Vec3 target = RadarTargeting.bestTrackPosition(level, linkedRadarPos, origin, linkedMuzzlePos,
+                    ballisticProfile);
             double deadzone = AeroRadarConfigs.server().controllerDeadzone.getF();
             if (target == null) {
                 if (RadarTargeting.isOwnStructureSelected(level, linkedRadarPos, linkedMuzzlePos)) {
@@ -638,6 +884,87 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         return lines;
     }
 
+    @Nullable
+    private BallisticProfile cachedBallistics(Vec3 projectileOrigin, AeroRadarServerConfig cfg) {
+        String signature = ballisticsMountSignature(projectileOrigin);
+        if (!signature.equals(lastBallisticsMountSignature)) {
+            lastBallisticsMountSignature = signature;
+            lastBallisticProfile = signature.contains("=1") ? resolveBallistics(projectileOrigin, cfg) : null;
+        }
+        return lastBallisticProfile;
+    }
+
+    private String ballisticsMountSignature(Vec3 projectileOrigin) {
+        boolean gunA = CbcBallisticsResolver.hasMountedCannon(level, parallaxGunA, projectileOrigin);
+        boolean gunB = CbcBallisticsResolver.hasMountedCannon(level, parallaxGunB, projectileOrigin);
+        boolean muzzle = CbcBallisticsResolver.hasMountedCannon(level, linkedMuzzlePos, projectileOrigin);
+        return posKey(parallaxGunA) + "=" + bit(gunA)
+                + ";A2:" + posKey(parallaxGunB) + "=" + bit(gunB)
+                + ";M:" + posKey(linkedMuzzlePos) + "=" + bit(muzzle);
+    }
+
+    private static String posKey(@Nullable BlockPos pos) {
+        return pos == null ? "none" : pos.asLong() + "";
+    }
+
+    private static char bit(boolean value) {
+        return value ? '1' : '0';
+    }
+
+    private void invalidateBallisticsCache() {
+        lastBallisticsMountSignature = null;
+        lastBallisticProfile = null;
+    }
+
+    @Nullable
+    private BallisticProfile resolveBallistics(Vec3 projectileOrigin, AeroRadarServerConfig cfg) {
+        BallisticProfile profile = CbcBallisticsResolver.resolve(level, parallaxGunA, projectileOrigin, cfg);
+        if (profile != null) {
+            return profile;
+        }
+        profile = CbcBallisticsResolver.resolve(level, parallaxGunB, projectileOrigin, cfg);
+        if (profile != null) {
+            return profile;
+        }
+        return CbcBallisticsResolver.resolve(level, linkedMuzzlePos, projectileOrigin, cfg);
+    }
+
+    public List<Component> ballisticsDebugReport() {
+        List<Component> lines = new ArrayList<>();
+        AeroRadarServerConfig cfg = AeroRadarConfigs.server();
+        SwivelBearingBlockEntity bearing = findAdjacentBearing();
+        Vec3 origin = projectileOrigin(bearing == null ? worldPosition.getCenter() : aimPivot(bearing));
+        BallisticProfile profile = cachedBallistics(origin, cfg);
+        if (profile == null) {
+            lines.add(Component.translatable("item.create_aero_radar.ballistics_debug.no_profile",
+                    parallaxGunA == null ? "none" : formatBlockPos(parallaxGunA),
+                    parallaxGunB == null ? "none" : formatBlockPos(parallaxGunB),
+                    linkedMuzzlePos == null ? "none" : formatBlockPos(linkedMuzzlePos))
+                    .withStyle(ChatFormatting.RED));
+            lines.add(Component.translatable("item.create_aero_radar.ballistics_debug.config_fallback",
+                    String.format("%.2f", cfg.projectileSpeed.getF())).withStyle(ChatFormatting.YELLOW));
+            return lines;
+        }
+        lines.add(Component.translatable("item.create_aero_radar.ballistics_debug.profile",
+                profile.source(),
+                String.format("%.2f", profile.speed()),
+                profile.barrelLength()).withStyle(ChatFormatting.GREEN));
+        lines.add(Component.translatable("item.create_aero_radar.ballistics_debug.forces",
+                String.format("%.4f", profile.gravity()),
+                String.format("%.5f", profile.drag()),
+                profile.quadraticDrag() ? "quadratic" : "linear",
+                profile.maxFlightTicks()).withStyle(ChatFormatting.GRAY));
+        if (level != null) {
+            lines.addAll(CbcBallisticsResolver.debugAmmoScan(level, parallaxGunA, origin));
+            lines.addAll(CbcBallisticsResolver.debugAmmoScan(level, parallaxGunB, origin));
+        }
+        return lines;
+    }
+
+    private static String formatBlockPos(BlockPos pos) {
+        return pos.getX() + ", " + pos.getY() + ", " + pos.getZ();
+    }
+
     // --- linking + config (the linking item / value-box UI is a later task; these are its seams) ---
     public void setLinkedRadar(@Nullable BlockPos radarPos) {
         this.linkedRadarPos = radarPos;
@@ -657,6 +984,7 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
     public void setLinkedMuzzle(@Nullable BlockPos muzzlePos, @Nullable Direction face) {
         this.linkedMuzzlePos = muzzlePos;
         this.linkedMuzzleFace = muzzlePos == null ? null : face;
+        invalidateBallisticsCache();
         setChanged();
         notifyUpdate();
     }
@@ -674,6 +1002,7 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
     public void setParallaxGuns(@Nullable BlockPos gunA, @Nullable BlockPos gunB) {
         this.parallaxGunA = gunA;
         this.parallaxGunB = gunB;
+        invalidateBallisticsCache();
         setChanged();
         notifyUpdate();
     }
@@ -706,6 +1035,8 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         tag.putDouble("Trim", trimDeg);
         tag.putDouble("MinDeg", minDeg);
         tag.putDouble("MaxDeg", maxDeg);
+        tag.putDouble("YawDeadzoneMinDeg", yawDeadzoneMinDeg);
+        tag.putDouble("YawDeadzoneMaxDeg", yawDeadzoneMaxDeg);
         tag.putDouble("TolDeg", tolDeg);
         tag.putDouble("DriveSign", driveSign);
         tag.putBoolean("DriveSignLocked", driveSignLocked);
@@ -725,6 +1056,8 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
         trimDeg = tag.getDouble("Trim");
         minDeg = tag.getDouble("MinDeg");
         maxDeg = tag.getDouble("MaxDeg");
+        yawDeadzoneMinDeg = tag.getDouble("YawDeadzoneMinDeg");
+        yawDeadzoneMaxDeg = tag.getDouble("YawDeadzoneMaxDeg");
         tolDeg = tag.contains("TolDeg") ? tag.getDouble("TolDeg") : 0.25;
         driveSign = tag.contains("DriveSign") ? tag.getDouble("DriveSign") : -1.0;
         // Persisting the lock closes the per-reload recalibration window where gravity back-drive on the pitch bearing
@@ -739,5 +1072,86 @@ public abstract class MechanicalAimControllerBlockEntity extends GeneratingKinet
                 ? Direction.from3DDataValue(tag.getInt("LinkedMuzzleFace")) : null;
         parallaxGunA = tag.contains("ParallaxGunA", Tag.TAG_LONG) ? BlockPos.of(tag.getLong("ParallaxGunA")) : null;
         parallaxGunB = tag.contains("ParallaxGunB", Tag.TAG_LONG) ? BlockPos.of(tag.getLong("ParallaxGunB")) : null;
+        invalidateBallisticsCache();
     }
+
+    private static class NamedScrollValueBehaviour extends ScrollValueBehaviour {
+        private final BehaviourType<NamedScrollValueBehaviour> type;
+        private final String key;
+        private final int netId;
+        private final int displayMin;
+        private final int displayMax;
+
+        NamedScrollValueBehaviour(Component label, MechanicalAimControllerBlockEntity be,
+                                  ValueBoxTransform slot, String key, String typeName, int netId,
+                                  int displayMin, int displayMax) {
+            super(label, be, slot);
+            this.key = key;
+            this.type = new BehaviourType<>(typeName);
+            this.netId = netId;
+            this.displayMin = displayMin;
+            this.displayMax = displayMax;
+        }
+
+        @Override
+        public BehaviourType<?> getType() {
+            return type;
+        }
+
+        @Override
+        public int netId() {
+            return netId;
+        }
+
+        @Override
+        public ValueSettingsBoard createBoard(Player player, BlockHitResult hitResult) {
+            return new ValueSettingsBoard(
+                    label,
+                    displayMax - displayMin,
+                    15,
+                    List.of(Component.literal("Value")),
+                    new ValueSettingsFormatter(settings -> Component.literal((settings.value() + displayMin) + "°")));
+        }
+
+        @Override
+        public ValueSettings getValueSettings() {
+            return new ValueSettings(0, Math.max(0, Math.min(displayMax - displayMin, value - displayMin)));
+        }
+
+        @Override
+        public void setValueSettings(Player player, ValueSettings settings, boolean ctrlDown) {
+            setValue(displayMin + Math.max(0, Math.min(displayMax - displayMin, settings.value())));
+        }
+
+        @Override
+        public void write(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
+            tag.putInt(key, value);
+        }
+
+        @Override
+        public void read(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
+            if (tag.contains(key, Tag.TAG_INT)) {
+                value = tag.getInt(key);
+            }
+        }
+    }
+
+    private static class YawDeadzoneValueBox extends ValueBoxTransform {
+        private final boolean lower;
+
+        YawDeadzoneValueBox(boolean lower) {
+            this.lower = lower;
+        }
+
+        @Override
+        public Vec3 getLocalOffset(LevelAccessor level, BlockPos pos, BlockState state) {
+            return VecHelper.voxelSpace(lower ? 5.0 : 11.0, 8.0, 15.5);
+        }
+
+        @Override
+        public void rotate(LevelAccessor level, BlockPos pos, BlockState state, PoseStack ms) {
+            TransformStack.of(ms).rotateYDegrees(180);
+        }
+    }
+
 }
